@@ -1,6 +1,7 @@
 #version 450
 
-// Decode flash attention for a q8_0 (or q4_0 with K_Q4_0) K / q4_0 V cache with head size 256: one subgroup of 32 per workgroup, all GQA rows of one token.
+// Decode flash attention for a q8_0 (or q4_0 with K_Q4_0) K / q4_0 V cache with head size 256. Each subgroup of 32 does all GQA rows of one KV head and one token.
+// A workgroup holds the subgroups of D_split KV heads x row_split tokens, which read the same K/V cache lines (heads are interleaved in the cache).
 // Each step takes Bc = 4 KV columns. QK: 8 lanes per column, one K block per lane, int8 dot with Q quantized once to registers.
 // PV: each lane owns 8 output dims (4 low and 4 high nibbles of one q4_0 block) for all rows, so each K/V byte is decoded once.
 
@@ -15,8 +16,10 @@
 #include "types.glsl"
 #include "flash_attn_base.glsl"
 
-// The host sets HSK = HSV = 256, WorkGroupSize = 32 and Bc = COLS.
+// The host sets HSK = HSV = 256, SubGroupSize = 32, WorkGroupSize = 32 * D_split * row_split and Bc = COLS.
 const uint32_t R = Br;                 // GQA rows of the token
+const uint32_t HEADS_PER_WG = D_split;
+const uint32_t TOKENS_PER_WG = row_split;
 const uint32_t K_LANES = 8;            // K blocks per K row, one lane each
 #ifdef K_Q4_0
 const uint32_t K_DWORDS = 5;           // dword window that holds the 16 qs bytes of one q4_0 block
@@ -25,6 +28,7 @@ const uint32_t K_DWORDS = 9;           // dword window that holds the 32 qs byte
 #endif
 const uint32_t V_DIMS = 8;             // output dims per lane
 const uint32_t COLS = 4;               // KV columns per step, == Bc
+const uint32_t SG = 32;                // subgroup size
 
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
 layout (binding = 1) readonly buffer K32 {uint data_k32[];};
@@ -60,6 +64,15 @@ void load_step(const uint j, const uint cc, const uint vq, const bool k_shift) {
 
 void main() {
     init_indices();
+
+    // init_indices() gives the first token and KV head of the workgroup; move to the ones of this subgroup
+    gqa_iq1 = gqa_iq1 * TOKENS_PER_WG + gl_SubgroupID / HEADS_PER_WG;
+    iq2 = (gl_WorkGroupID.y * HEADS_PER_WG + gl_SubgroupID % HEADS_PER_WG) * p.gqa_ratio;
+    if (gqa_iq1 >= p.ne2 || iq2 >= p.neq2) {
+        return;
+    }
+    ik2 = iq2 / rk2;
+    iv2 = iq2 / rv2;
 
     const uint lane = gl_SubgroupInvocationID;
     const uint cc = lane / K_LANES;    // QK: column in the step
@@ -182,7 +195,7 @@ void main() {
             }
         }
         float m_step = s_own;
-        [[unroll]] for (uint s = K_LANES; s < WorkGroupSize; s *= 2) {
+        [[unroll]] for (uint s = K_LANES; s < SG; s *= 2) {
             m_step = max(m_step, subgroupShuffleXor(m_step, s));
         }
         const float m_new = max(M_own, m_step);
@@ -221,7 +234,7 @@ void main() {
     }
 
     float L = L_own;
-    [[unroll]] for (uint s = K_LANES; s < WorkGroupSize; s *= 2) {
+    [[unroll]] for (uint s = K_LANES; s < SG; s *= 2) {
         L += subgroupShuffleXor(L, s);
     }
 

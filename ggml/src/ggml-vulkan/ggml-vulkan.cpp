@@ -1148,6 +1148,7 @@ struct vk_device_struct {
     bool allow_sysmem_fallback;
     bool disable_graph_optimize;
     bool disable_fa_vec;
+    bool disable_fa_vec_group;
     bool disable_ptq1_0_w32;
     bool disable_fwht_q8;
     bool disable_fwht_glu;
@@ -3850,15 +3851,16 @@ static bool ggml_vk_fa_vec_supported(const vk_device& device, const ggml_tensor 
 #endif
 }
 
-static vk_fa_tuning_params get_fa_tuning_params_vec(uint32_t gqa_ratio) {
+// d_split and row_split are the KV heads and tokens per workgroup, one subgroup each
+static vk_fa_tuning_params get_fa_tuning_params_vec(const vk_device& device, uint32_t gqa_ratio, uint32_t n_kv_heads, uint32_t n_tokens) {
     vk_fa_tuning_params result{};
     result.path = FA_VEC;
-    result.workgroup_size = 32;
     result.subgroup_size = 32;
     result.block_rows = gqa_ratio;
     result.block_cols = 4;
-    result.d_split = 1;
-    result.row_split = 1;
+    result.d_split = device->disable_fa_vec_group ? 1 : std::min(n_kv_heads, 4u);
+    result.row_split = device->disable_fa_vec_group ? 1 : std::min(n_tokens, 2u);
+    result.workgroup_size = result.subgroup_size * result.d_split * result.row_split;
     return result;
 }
 
@@ -6492,6 +6494,7 @@ static vk_device ggml_vk_get_device(size_t idx) {
         device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr;
 
         device->disable_fa_vec = getenv("GGML_VK_DISABLE_FA_VEC") != nullptr;
+        device->disable_fa_vec_group = getenv("GGML_VK_DISABLE_FA_VEC_GROUP") != nullptr;
         device->disable_ptq1_0_w32 = getenv("GGML_VK_DISABLE_PTQ1_0_W32") != nullptr;
         device->disable_fwht_q8 = getenv("GGML_VK_DISABLE_FWHT_Q8") != nullptr;
         device->disable_fwht_glu = getenv("GGML_VK_DISABLE_FWHT_GLU") != nullptr;
@@ -11730,7 +11733,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
 
     tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, k_type_eff, v_type_eff, f32acc);
     if (!use_dequant_kv && ggml_vk_fa_vec_supported(ctx->device, dst, gqa_ratio)) {
-        tuning_params = get_fa_tuning_params_vec(gqa_ratio);
+        tuning_params = get_fa_tuning_params_vec(ctx->device, gqa_ratio, workgroups_y, workgroups_x);
     }
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
@@ -11819,7 +11822,7 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
 
     // Try to use split_k when KV is large enough to be worth the overhead.
     if (tuning_params.path == FA_VEC) {
-        // one subgroup per workgroup: about 8 workgroups per CU, and at least 32 KV columns per split
+        // about 8 subgroups per CU, and at least 32 KV columns per split
         split_k = std::max(1u, std::min(shader_core_count * 8 / (workgroups_x * workgroups_y * workgroups_z), KV / 32));
     } else if (gqa_ratio > 1 && workgroups_x <= Br) {
         split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
@@ -11828,6 +11831,11 @@ static void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         if (total_wgs_no_split < shader_core_count * 2) {
             split_k = shader_core_count * 2 / total_wgs_no_split;
         }
+    }
+
+    if (tuning_params.path == FA_VEC) {
+        workgroups_x = CEIL_DIV(workgroups_x, tuning_params.row_split);
+        workgroups_y = CEIL_DIV(workgroups_y, tuning_params.d_split);
     }
 
     if (split_k > 1) {
