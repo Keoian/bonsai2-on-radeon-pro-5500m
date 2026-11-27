@@ -3,3 +3,5 @@ models/
 *.gguf
 # saved chats (chat-cache.ps1), large and tied to one model and its settings
 slots/
+# K-cache mean-centering biases (tools/kv-mean-center), 66 KB each, made for one model and K cache type
+!kv-mean-center/*.gguf
