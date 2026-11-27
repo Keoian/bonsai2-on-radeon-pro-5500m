@@ -3,7 +3,9 @@
 A build of the [PrismML llama.cpp fork](https://github.com/PrismML-Eng/llama.cpp) that runs
 [Ternary Bonsai 2 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf) at about
 **14.5 tokens/s** on an 8 GB AMD Radeon Pro 5500M, up from about 1.7 tokens/s on the stock fork.
-It adds a one-command launcher and a small single-file chat UI.
+It adds a one-command launcher and a small single-file chat UI. It also runs
+[Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF), with a 72k context and MTP;
+see [Bonsai 2.5](#bonsai-25).
 
 Nothing here is new kernel work. It is upstream `prism` with two open Vulkan pull requests merged in:
 
@@ -201,6 +203,78 @@ verify in about 63 ms (a guess from the 1 -> 2 column cost), which with 22 ms of
 no gain unless the drafting also gets much cheaper.
 
 `-Lan` exposes an unauthenticated API. Only use it on a network you trust, or add `-- --api-key <key>`.
+
+## Bonsai 2.5
+
+[Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (PrismML, 2026-11-24) is
+Bonsai 2 retrained for agents and tool use. It has the same architecture, tensors, `PTQ1_0` packing and chat template,
+so all the kernels above apply. Put these in `bonsai2-5500m\models\`:
+
+- `Ternary-Bonsai-2.5-27B-PTQ1_0.gguf` (5.6 GiB);
+- `Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` (5.8 GiB) for MTP. It carries PrismML's own draft head (Q4_0), so
+  `graft-mtp.py` is not needed;
+- the vision projector is the same file as for Bonsai 2 (same sha256), so the existing one is used.
+
+```
+.\bonsai2-5500m\start-server.ps1 -Version 2.5 -Mtp     # 72k context
+.\bonsai2-5500m\start-server.ps1 -Version 2.5          # 96k context
+.\bonsai2-5500m\start-server.ps1 -Version 2.5 -Mtp -CacheK q8_0 -Ctx 49152   # 48k with the Bonsai 2 cache types
+```
+
+| Bonsai 2.5, server decode | No MTP | MTP |
+|---|---|---|
+| short context, greedy, 4 prompts x 128 tokens, thinking off | 19.5 tok/s | 26.3 tok/s, 72.7% accepted |
+| short context, temperature 1.0 / top-p 0.95 / top-k 20, seeded | | 27.3-27.9 tok/s, 77% accepted |
+| 64k tokens of context (the 72k cache filled with WikiText), 128 tokens at temperature 1.0 | 14.9 tok/s | 17.7 tok/s, 75% accepted |
+
+Two weight sets per layer (`ssm_alpha`, `ssm_beta`) are f32 in 2.5 (bf16 in 2), which turned off the fused gate
+kernel until it learned f32 weights (+1.2% decode). With MTP the speed is that of Bonsai 2 with the community head.
+
+### How 2.5 fits 72k with MTP
+
+With the Bonsai 2 cache types (8-bit keys, 4-bit values) 2.5 fits 48k with MTP (52k does not load; 2.5 is 45 MiB
+larger) and 68k without. For more, the launcher uses 4-bit keys for 2.5 (`q4_0`, 18 KiB per token instead of 26):
+
+| Cache (keys / values) | MTP | No MTP |
+|---|---|---|
+| q8_0 / q4_0 | 48k (7.60 GB in VRAM after a 2k prompt) | 64k (7.55 GB), 68k loads |
+| **q4_0 / q4_0, keys mean-centered (2.5 default)** | **72k (7.65 GB)**, 76k does not load | **96k (7.64 GB)**, 100k does not load |
+
+The decode attention kernel (`flash_attn_vec.comp`) handles 4-bit keys at the same speed as 8-bit ones: it is limited
+by its arithmetic, not by memory reads. MTP at 72k with 4-bit keys decodes as fast as at 48k with 8-bit keys
+(27.9 vs 28.0 tok/s at short context).
+
+4-bit keys cost accuracy, and Bonsai 2.5 is more sensitive to it than Bonsai 2. Before quantizing, the launcher
+subtracts each key channel's average (`--kv-mean-center`, a 66 KB file in `bonsai2-5500m\kv-mean-center\`, made with
+`llama-kv-mean-center` from 400 KB of WikiText-2 training text). Every key loses the same vector, so every attention score of a query moves
+by the same amount, which softmax ignores: attention is unchanged except for rounding, and the 4-bit keys spend their
+range on the part that varies. KL divergence of the next-token distribution against a full-precision (f16) cache,
+WikiText-2 test, 4 x 4096 tokens (lower is better):
+
+| Cache (keys / values) | Perplexity | KL divergence | Same top token |
+|---|---|---|---|
+| f16 / f16 | 10.224 | | |
+| q8_0 / q4_0 | 10.214 | 0.0019 | 98.1% |
+| q4_0 / q4_0 | 10.341 | 0.0053 | 97.2% |
+| **q4_0 / q4_0, mean-centered** | **10.219** | **0.0036** | **97.5%** |
+
+The centered 4-bit cache keeps the perplexity of the 8-bit one and about doubles its (small) divergence.
+`-NoMeanCenter` turns the centering off; `-CacheK q8_0` goes back to the 8-bit keys (and the shorter context).
+
+### Long contexts
+
+Test: a 72k MTP server (`-Version 2.5 -Mtp`) filled with 65,536 tokens of WikiText, then 128-token generations at
+that depth.
+
+- VRAM stayed at 7.65 GB dedicated and 0.40 GB shared for the whole prompt, the same as after the first 2k-token
+  prompt: the cache is allocated up front, and nothing grows with the depth.
+- Decode at 64k: 17.7 tok/s with MTP (75% of drafts accepted, about 100 ms per step) and 14.9 tok/s without (the
+  same cache restored into a server without MTP). At that depth attention takes about 1 ms per layer per token,
+  2 ms for the 2-token MTP verify, so it is about a third of each step.
+- Reading the prompt took 64 minutes (17 tok/s on average): 54 tok/s in the first 4k tokens, 26 at 18k, 17 at 35k,
+  12 at 51k. The prompt side of attention is the slow part at depth (2.7 s per layer for a 512-token batch at 64k).
+  In a chat only each turn's new text is read, but a long paste deep into a chat takes minutes. A 64k context saved
+  with `.\chat-cache.ps1 save` is a 1.9 GB file and restores in 2 s.
 
 ## Chat UI
 
