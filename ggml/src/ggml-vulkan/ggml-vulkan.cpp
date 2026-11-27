@@ -3827,7 +3827,7 @@ static bool ggml_vk_fa_xor32_shmem(const vk_device& device, const vk_fa_tuning_p
 
 static bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool f32acc, ggml_type k_type = GGML_TYPE_F16, ggml_type v_type = GGML_TYPE_F16);
 
-// Decode FA for a q8_0 K / q4_0 V cache with head size 256 and up to 8 GQA rows, see flash_attn_vec.comp. Tested on RDNA1.
+// Decode FA for a q8_0 or q4_0 K / q4_0 V cache with head size 256 and up to 8 GQA rows, see flash_attn_vec.comp. Tested on RDNA1.
 static bool ggml_vk_fa_vec_supported(const vk_device& device, const ggml_tensor * dst, uint32_t gqa_ratio) {
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     const ggml_tensor * k = dst->src[1];
@@ -3839,7 +3839,7 @@ static bool ggml_vk_fa_vec_supported(const vk_device& device, const ggml_tensor 
     const bool subgroup32 = device->subgroup_size == 32 || (device->subgroup_size_control && device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32);
     return !device->disable_fa_vec && device->vendor_id == VK_VENDOR_ID_AMD && subgroup32 && device->integer_dot_product &&
            device->subgroup_clustered && device->subgroup_shuffle && device->subgroup_ballot && device->subgroup_vote &&
-           k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0 && k->ne[0] == 256 && v->ne[0] == 256 &&
+           (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && v->type == GGML_TYPE_Q4_0 && k->ne[0] == 256 && v->ne[0] == 256 &&
            gqa_ratio > 1 && gqa_ratio <= 8 && dst->src[4] == nullptr && max_bias == 0.0f && logit_softcap == 0.0f &&
            k->nb[1] % 4 == 0 && k->nb[2] % 4 == 0 && k->nb[3] % 4 == 0;
 #else
@@ -4670,7 +4670,9 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     for (auto &fa : device->pipeline_flash_attn_f32_f16) {
         if (fa.first.path != FA_VEC) continue;
-        ggml_vk_create_pipeline(device, fa.second, "flash_attn_vec_q8_0_q4_0", flash_attn_vec_q8_0_q4_0_len, flash_attn_vec_q8_0_q4_0_data, "main", 7,
+        const bool k_q4_0 = fa.first.k_type == GGML_TYPE_Q4_0;
+        ggml_vk_create_pipeline(device, fa.second, k_q4_0 ? "flash_attn_vec_q4_0_q4_0" : "flash_attn_vec_q8_0_q4_0",
+                                k_q4_0 ? flash_attn_vec_q4_0_q4_0_len : flash_attn_vec_q8_0_q4_0_len, k_q4_0 ? flash_attn_vec_q4_0_q4_0_data : flash_attn_vec_q8_0_q4_0_data, "main", 7,
                                 sizeof(vk_flash_attn_push_constants), {fa.first.Br, 1, 1},
                                 get_fa_spec_constants(fa.first), fa.first.aligned ? fa.first.Bc : 1, true,
                                 true, fa.first.subgroup_size);

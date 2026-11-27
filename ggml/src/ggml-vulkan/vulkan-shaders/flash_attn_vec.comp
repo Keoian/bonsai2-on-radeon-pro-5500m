@@ -1,7 +1,7 @@
 #version 450
 
-// Decode flash attention for a q8_0 K / q4_0 V cache with head size 256: one subgroup of 32 per workgroup, all GQA rows of one token.
-// Each step takes Bc = 4 KV columns. QK: 8 lanes per column, one q8_0 block per lane, int8 dot with Q quantized once to registers.
+// Decode flash attention for a q8_0 (or q4_0 with K_Q4_0) K / q4_0 V cache with head size 256: one subgroup of 32 per workgroup, all GQA rows of one token.
+// Each step takes Bc = 4 KV columns. QK: 8 lanes per column, one K block per lane, int8 dot with Q quantized once to registers.
 // PV: each lane owns 8 output dims (4 low and 4 high nibbles of one q4_0 block) for all rows, so each K/V byte is decoded once.
 
 #extension GL_EXT_control_flow_attributes : enable
@@ -17,8 +17,12 @@
 
 // The host sets HSK = HSV = 256, WorkGroupSize = 32 and Bc = COLS.
 const uint32_t R = Br;                 // GQA rows of the token
-const uint32_t K_LANES = 8;            // q8_0 blocks per K row, one lane each
+const uint32_t K_LANES = 8;            // K blocks per K row, one lane each
+#ifdef K_Q4_0
+const uint32_t K_DWORDS = 5;           // dword window that holds the 16 qs bytes of one q4_0 block
+#else
 const uint32_t K_DWORDS = 9;           // dword window that holds the 32 qs bytes of one q8_0 block
+#endif
 const uint32_t V_DIMS = 8;             // output dims per lane
 const uint32_t COLS = 4;               // KV columns per step, == Bc
 
@@ -59,7 +63,7 @@ void main() {
 
     const uint lane = gl_SubgroupInvocationID;
     const uint cc = lane / K_LANES;    // QK: column in the step
-    const uint kb = lane % K_LANES;    // QK: q8_0 block
+    const uint kb = lane % K_LANES;    // QK: K block
     const uint vb = lane / 4;          // PV: q4_0 block
     const uint vq = lane % 4;          // PV: qs dword in the block
 
@@ -70,6 +74,11 @@ void main() {
     const uint q_offset = gqa_iq1*p.nb01 + (iq2*p.nb02 + iq3*p.nb03) / 4;
     const bool k_shift = (kb & 1) == 0;
     int32_t qs[R][K_DWORDS];
+#ifdef K_Q4_0
+    // Q elements 16..31 of the block, against the high nibbles; qsum folds the -8 offset of the nibbles
+    int32_t qsh[R][K_DWORDS];
+    int32_t qsum[R];
+#endif
     float qd[R];
     [[unroll]] for (uint r = 0; r < R; ++r) {
         vec4 qv[8];
@@ -85,11 +94,26 @@ void main() {
         [[unroll]] for (uint i = 0; i < 8; ++i) {
             q[i] = pack32(i8vec4(round(qv[i] * id)));
         }
+#ifdef K_Q4_0
+        qsum[r] = 0;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            qsum[r] = dotPacked4x8EXT(int32_t(q[i]), 0x01010101) + qsum[r];
+        }
+        [[unroll]] for (uint i = 0; i < K_DWORDS; ++i) {
+            const uint lo  = i > 0 ? q[i - 1] : 0;
+            const uint hi  = i < 4 ? q[i] : 0;
+            const uint loh = i > 0 ? q[i + 3] : 0;
+            const uint hih = i < 4 ? q[i + 4] : 0;
+            qs[r][i]  = int32_t(k_shift ? (lo >> 16) | (hi << 16) : hi);
+            qsh[r][i] = int32_t(k_shift ? (loh >> 16) | (hih << 16) : hih);
+        }
+#else
         [[unroll]] for (uint i = 0; i < K_DWORDS; ++i) {
             const uint lo = i > 0 ? q[i - 1] : 0;
             const uint hi = i < 8 ? q[i] : 0;
             qs[r][i] = int32_t(k_shift ? (lo >> 16) | (hi << 16) : hi);
         }
+#endif
     }
 
     float O[R][V_DIMS];
@@ -128,11 +152,26 @@ void main() {
 
         // S for every row of column cc, summed over the K_LANES lanes of the column
         float S[R];
+#ifdef K_Q4_0
+        int32_t ckl[K_DWORDS], ckh[K_DWORDS];
+        [[unroll]] for (uint i = 0; i < K_DWORDS; ++i) {
+            ckl[i] = int32_t(ck[i] & 0x0F0F0F0F);
+            ckh[i] = int32_t((ck[i] >> 4) & 0x0F0F0F0F);
+        }
+#endif
         [[unroll]] for (uint r = 0; r < R; ++r) {
+#ifdef K_Q4_0
+            int32_t acc = -8 * qsum[r];
+            [[unroll]] for (uint i = 0; i < K_DWORDS; ++i) {
+                acc += dotPacked4x8EXT(qs[r][i], ckl[i]);
+                acc += dotPacked4x8EXT(qsh[r][i], ckh[i]);
+            }
+#else
             int32_t acc = 0;
             [[unroll]] for (uint i = 0; i < K_DWORDS; ++i) {
                 acc += dotPacked4x8EXT(qs[r][i], int32_t(ck[i]));
             }
+#endif
             S[r] = subgroupClusteredAdd(float(acc) * (qd[r] * dk), K_LANES) + mval;
         }
 
