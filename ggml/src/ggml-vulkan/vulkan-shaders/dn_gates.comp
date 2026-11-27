@@ -1,6 +1,6 @@
 #version 450
 
-// The gates of a gated delta net layer in one dispatch (bf16 weights):
+// The gates of a gated delta net layer in one dispatch (bf16 weights, or f32 with W_F32):
 //   gate = softplus(w_alpha * x + dt_bias) * ssm_a,  beta = sigmoid(w_beta * x)
 // One workgroup per output: workgroup x in 0 .. R-1 is an alpha row, R .. 2R-1 a beta row; workgroup y is the column.
 
@@ -15,8 +15,8 @@ layout(push_constant) uniform parameter {
     uint R;             // rows of each weight
     uint x_offset;      // floats
     uint x_stride;      // floats between columns
-    uint wa_offset;     // bf16 pairs
-    uint wb_offset;     // bf16 pairs
+    uint wa_offset;     // weight pairs
+    uint wb_offset;     // weight pairs
     uint bias_offset;
     uint a_offset;
     uint gate_offset;
@@ -26,8 +26,18 @@ layout(push_constant) uniform parameter {
 } p;
 
 layout(binding = 0) readonly buffer X {float data_x[];};
+#ifdef W_F32
+layout(binding = 1) readonly buffer WA {vec2 data_wa[];};
+layout(binding = 2) readonly buffer WB {vec2 data_wb[];};
+vec2 load_w(const bool beta, const uint i) { return beta ? data_wb[i] : data_wa[i]; }
+#else
 layout(binding = 1) readonly buffer WA {uint data_wa[];};
 layout(binding = 2) readonly buffer WB {uint data_wb[];};
+vec2 load_w(const bool beta, const uint i) {
+    const uint w = beta ? data_wb[i] : data_wa[i];
+    return vec2(uintBitsToFloat(w << 16), uintBitsToFloat(w & 0xFFFF0000u));
+}
+#endif
 layout(binding = 3) readonly buffer BI {float data_bias[];};
 layout(binding = 4) readonly buffer SA {float data_sa[];};
 layout(binding = 5) writeonly buffer G {float data_gate[];};
@@ -58,15 +68,15 @@ void main() {
     for (; i + (UNROLL - 1) * nt < npairs; i += UNROLL * nt) {
         [[unroll]] for (uint k = 0; k < UNROLL; ++k) {
             const uint ip = i + k * nt;
-            const uint w = beta ? data_wb[wbase + ip] : data_wa[wbase + ip];
-            acc[k] = fma(uintBitsToFloat(w << 16), data_x[xbase + 2 * ip], acc[k]);
-            acc[k] = fma(uintBitsToFloat(w & 0xFFFF0000u), data_x[xbase + 2 * ip + 1], acc[k]);
+            const vec2 w = load_w(beta, wbase + ip);
+            acc[k] = fma(w.x, data_x[xbase + 2 * ip], acc[k]);
+            acc[k] = fma(w.y, data_x[xbase + 2 * ip + 1], acc[k]);
         }
     }
     for (; i < npairs; i += nt) {
-        const uint w = beta ? data_wb[wbase + i] : data_wa[wbase + i];
-        acc[0] = fma(uintBitsToFloat(w << 16), data_x[xbase + 2 * i], acc[0]);
-        acc[0] = fma(uintBitsToFloat(w & 0xFFFF0000u), data_x[xbase + 2 * i + 1], acc[0]);
+        const vec2 w = load_w(beta, wbase + i);
+        acc[0] = fma(w.x, data_x[xbase + 2 * i], acc[0]);
+        acc[0] = fma(w.y, data_x[xbase + 2 * i + 1], acc[0]);
     }
     float sum = 0.0;
     [[unroll]] for (uint k = 0; k < UNROLL; ++k) {

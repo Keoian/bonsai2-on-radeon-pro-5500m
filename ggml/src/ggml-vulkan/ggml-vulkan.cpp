@@ -1079,8 +1079,9 @@ struct vk_device_struct {
     // the signed wide transforms that load the gated norm of a delta net layer, regrouped by head
     vk_pipeline pipeline_fwht_wide_signed_gnorm_f32[GGML_VK_FWHT_NUM_SIZES];
     vk_pipeline pipeline_fwht_wide_signed_gnorm_q8_f32[GGML_VK_FWHT_NUM_SIZES];
-    // the gates of a gated delta net layer (two bf16 mat-vecs and their elementwise tails) in one dispatch
+    // the gates of a gated delta net layer (two bf16 or f32 mat-vecs and their elementwise tails) in one dispatch
     vk_pipeline pipeline_dn_gates_f32;
+    vk_pipeline pipeline_dn_gates_f32_wf32;
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
     vk_pipeline pipeline_cumsum_multipass1_f32;
@@ -6038,6 +6039,7 @@ static void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     if (!device->disable_dn_gates && device->subgroup_arithmetic && device->subgroup_basic) {
         // 256 invocations per output row: 10.6 us for Bonsai's 2 x 48 rows of 5120, against 21 us with one subgroup of 64
         ggml_vk_create_pipeline(device, device->pipeline_dn_gates_f32, "dn_gates_f32", dn_gates_f32_len, dn_gates_f32_data, "main", 7, sizeof(vk_op_dn_gates_push_constants), {1, 1, 1}, { 256 }, 1, true, true, device->subgroup_size);
+        ggml_vk_create_pipeline(device, device->pipeline_dn_gates_f32_wf32, "dn_gates_f32_wf32", dn_gates_f32_wf32_len, dn_gates_f32_wf32_data, "main", 7, sizeof(vk_op_dn_gates_push_constants), {1, 1, 1}, { 256 }, 1, true, true, device->subgroup_size);
     }
 
     const uint32_t cumsum_elem_per_thread = (device->vendor_id == VK_VENDOR_ID_AMD || device->vendor_id == VK_VENDOR_ID_INTEL) ? 2 : 4;
@@ -10787,7 +10789,7 @@ static bool ggml_vk_can_fuse_dn_gates(const ggml_backend_vk_context * ctx, const
     const int64_t K = wa->ne[0];
     const int64_t R = wa->ne[1];
     const int64_t M = x->ne[1];
-    if (mb->src[1] != x || wa->type != GGML_TYPE_BF16 || wb->type != GGML_TYPE_BF16 || !ggml_are_same_shape(wa, wb) ||
+    if (mb->src[1] != x || (wa->type != GGML_TYPE_BF16 && wa->type != GGML_TYPE_F32) || wb->type != wa->type || !ggml_are_same_shape(wa, wb) ||
         !ggml_is_contiguous(wa) || !ggml_is_contiguous(wb) || K % 2 != 0 ||
         x->type != GGML_TYPE_F32 || x->ne[0] != K || M > 8 || x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
         !ggml_is_contiguous(ma) || !ggml_is_contiguous(mb) || ma->ne[0] != R || mb->ne[0] != R ||
@@ -10806,8 +10808,9 @@ static bool ggml_vk_can_fuse_dn_gates(const ggml_backend_vk_context * ctx, const
     if (ggml_vk_any_overlap({ n[8] }, { x, wa, wb, bias, sa }) && (!ggml_is_contiguous(n[6]) || ggml_vk_any_overlap({ n[6] }, { x, wa, wb, bias, sa, n[4] }))) {
         return false;
     }
-    // the weights are read as bf16 pairs
-    return get_misalign_bytes(ctx, wa) % 4 == 0 && get_misalign_bytes(ctx, wb) % 4 == 0;
+    // the weights are read as pairs
+    const size_t pair = 2 * ggml_type_size(wa->type);
+    return get_misalign_bytes(ctx, wa) % pair == 0 && get_misalign_bytes(ctx, wb) % pair == 0;
 }
 
 static void ggml_vk_dn_gates(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -10829,13 +10832,15 @@ static void ggml_vk_dn_gates(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t R = (uint32_t)wa->ne[1];
     const uint32_t M = (uint32_t)x->ne[1];
 
-    vk_pipeline pipeline = ctx->device->pipeline_dn_gates_f32;
+    const bool w_f32 = wa->type == GGML_TYPE_F32;
+    const uint32_t pair = w_f32 ? 2 * sizeof(float) : 4;
+    vk_pipeline pipeline = w_f32 ? ctx->device->pipeline_dn_gates_f32_wf32 : ctx->device->pipeline_dn_gates_f32;
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_op_dn_gates_push_constants pc = {
         K, R,
         (uint32_t)(get_misalign_bytes(ctx, x) / sizeof(float)), (uint32_t)(x->nb[1] / sizeof(float)),
-        (uint32_t)(get_misalign_bytes(ctx, wa) / 4), (uint32_t)(get_misalign_bytes(ctx, wb) / 4),
+        (uint32_t)(get_misalign_bytes(ctx, wa) / pair), (uint32_t)(get_misalign_bytes(ctx, wb) / pair),
         (uint32_t)(get_misalign_bytes(ctx, bias) / sizeof(float)), (uint32_t)(get_misalign_bytes(ctx, sa) / sizeof(float)),
         (uint32_t)(get_misalign_bytes(ctx, gate) / sizeof(float)), R,
         (uint32_t)(get_misalign_bytes(ctx, beta_out) / sizeof(float)), R,
@@ -18586,7 +18591,7 @@ static void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * 
         // the 9 nodes of the gated delta net gates (ggml_vk_can_fuse_dn_gates)
         auto const &is_dn_gates_at = [&](int start) -> bool {
             return match_pattern({ GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_UNARY }, start) &&
-                graph->nodes[start]->src[0]->type == GGML_TYPE_BF16 && graph->nodes[start + 6]->src[1] == graph->nodes[start]->src[1] &&
+                (graph->nodes[start]->src[0]->type == GGML_TYPE_BF16 || graph->nodes[start]->src[0]->type == GGML_TYPE_F32) && graph->nodes[start + 6]->src[1] == graph->nodes[start]->src[1] &&
                 ggml_get_unary_op(graph->nodes[start + 3]) == GGML_UNARY_OP_SOFTPLUS && ggml_get_unary_op(graph->nodes[start + 8]) == GGML_UNARY_OP_SIGMOID;
         };
         // the gated norm of a delta net layer before such a transform (ggml_vk_can_fuse_fwht_gnorm)
