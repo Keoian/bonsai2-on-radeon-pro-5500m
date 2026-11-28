@@ -274,10 +274,10 @@ that depth.
 - Decode at 64k: 17.7 tok/s with MTP (75% of drafts accepted, about 100 ms per step) and 14.9 tok/s without (the
   same cache restored into a server without MTP). At that depth attention takes about 1 ms per layer per token,
   2 ms for the 2-token MTP verify, so it is about a third of each step.
-- Reading the prompt took 21 minutes (51 tok/s on average): 72 tok/s in the first 4k tokens, 59 at 18k, 48 at 35k,
-  45 at 51k, 43 at 63k. Before the prompt attention kernel (`flash_attn_pp.comp`) it took 64 minutes (17 tok/s on
-  average, 12 at 51k): the old shader spent 2.7 s per layer on a 512-token batch at 64k, the new one 0.27 s. The
-  rest takes the same time at any depth, about 6.4 s per 512 tokens (80 tok/s at short context), mostly the ternary
+- Reading the prompt took 18 minutes (60 tok/s on average): 77 tok/s in the first 4k tokens, 69 at 18k, 61 at 35k,
+  51 at 51k and at 63k. Before the prompt attention kernel (`flash_attn_pp.comp`) it took 64 minutes (17 tok/s on
+  average, 12 at 51k): the old shader spent 2.7 s per layer on a 512-token batch at 64k, the new one 0.23 s. The
+  rest takes the same time at any depth, about 6.2 s per 512 tokens (83 tok/s at short context), mostly the ternary
   matrix products. In a chat only each turn's new text is read. A 64k context saved with `.\chat-cache.ps1 save` is a
   1.9 GB file and restores in 2 s.
 
