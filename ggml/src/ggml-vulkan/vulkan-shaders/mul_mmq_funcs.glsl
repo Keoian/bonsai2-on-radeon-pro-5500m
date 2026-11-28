@@ -70,7 +70,8 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 ACC_TYPE mmq_dot_product(const uint ib_a) {
     int32_t q_sum = 0;
     [[unroll]] for (uint iqs = 0; iqs < 8; ++iqs) {
-        q_sum += dotPacked4x8EXT(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
+        // the saturating form keeps the add inside v_dot4 on RDNA1; sums are far from the int32 range
+        q_sum = dotPacked4x8AccSatEXT(cache_a[ib_a].qs[iqs], cache_b.qs[iqs], q_sum);
     }
 
     return ACC_TYPE(float(cache_a[ib_a].dm) * (float(q_sum) * float(cache_b.ds.x) - float(cache_b.ds.y)));
