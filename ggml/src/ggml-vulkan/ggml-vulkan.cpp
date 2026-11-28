@@ -4232,8 +4232,8 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
 
     const uint32_t BM = warptile[1];
     const uint32_t BN = warptile[2];
-    // mul_mmq.comp: BK_STEP=1 for MUL_MAT_ID, 4 otherwise.
-    const uint32_t BK_STEP = mul_mat_id ? 1u : 4u;
+    // mul_mmq.comp: BK_STEP=1 for MUL_MAT_ID, 2 for PTQ1_0 (mul_mmq_shmem_types.glsl), 4 otherwise.
+    const uint32_t BK_STEP = mul_mat_id ? 1u : (src0_type == GGML_TYPE_PTQ1_0 ? 2u : 4u);
 
     const uint32_t buf_a_size = BM * BK_STEP * block_a_size;
     const uint32_t buf_b_size = BN * BK_STEP * block_b_size;

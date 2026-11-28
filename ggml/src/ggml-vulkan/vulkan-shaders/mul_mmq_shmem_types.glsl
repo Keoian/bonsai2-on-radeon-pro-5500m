@@ -15,6 +15,10 @@ struct block_a_cache {
 };
 #elif defined(DATA_A_Q2_0) || defined(DATA_A_PTQ1_0)
 #define QUANT_R_MMQ 1
+#if defined(DATA_A_PTQ1_0) && !defined(MUL_MAT_ID)
+// half the shmem of 4, so more workgroups fit a CU (RDNA1: 3-7% faster), keep in sync with ggml_vk_matmul_int_shmem_support
+#define BK_STEP 2
+#endif
 struct block_a_cache {
     int32_t qs[8];
     FLOAT_TYPE dm;
