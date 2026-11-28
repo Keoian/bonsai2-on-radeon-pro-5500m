@@ -41,7 +41,7 @@ shared float Qdsh[ROWS * 8];           // Q block scales; after the loop: M of e
 shared uvec4 Ksh[Bc * KS];             // int8 K of the step
 shared float Kdsh[Bc * KDS];
 shared uvec4 Vsh[Bc * 32];             // f16 V of the step
-shared vec4 Psh[Bc * ROWS / 4];        // P[column][row]
+shared f16vec4 Psh[Bc * ROWS / 4];     // P[column][row] (f16: PV sums each step's 16 columns in packed f16)
 shared vec4 Esh[ROWS / 4];             // rescale of each row in this step; after the loop: L of each row
 shared float Msh[T * Bc];              // mask of the step
 shared uint rescale_sh;
@@ -278,7 +278,7 @@ void main() {
             const float smax = subgroupClusteredMax(max(S[i][0], S[i][1]), 8);
             float e = 1.0;
             // keep the old max until a score is 8 above it (P <= e^8 in fp32), so most steps skip the O rescale
-            if (smax > Mrow[i] + 8.0) {
+            if (smax > Mrow[i]) {
                 e = exp(Mrow[i] - smax);
                 Mrow[i] = smax;
                 Lrow[i] *= e;
@@ -286,8 +286,8 @@ void main() {
             const float p0 = exp(S[i][0] - Mrow[i]);
             const float p1 = exp(S[i][1] - Mrow[i]);
             Lrow[i] += p0 + p1;
-            Psh[(ct * ROWS + r) / 4][r % 4] = p0;
-            Psh[((ct + 8) * ROWS + r) / 4][r % 4] = p1;
+            Psh[(ct * ROWS + r) / 4][r % 4] = float16_t(p0);
+            Psh[((ct + 8) * ROWS + r) / 4][r % 4] = float16_t(p1);
             if (ct == 0) {
                 Esh[r / 4][r % 4] = e;
             }
@@ -308,22 +308,35 @@ void main() {
                 }
             }
         }
+        // the step's PV in packed f16 (P <= 1, 16 terms), then added to the fp32 O
+        f16vec2 Oh[12][4];
         [[unroll]] for (uint c = 0; c < Bc; ++c) {
             const uvec4 vv = Vsh[c * 32 + dg];
-            float16_t v[8];
+            f16vec2 v[4];
             [[unroll]] for (uint k = 0; k < 4; ++k) {
-                const f16vec2 f = unpackFloat2x16(vv[k]);
-                v[2 * k] = f.x;
-                v[2 * k + 1] = f.y;
+                v[k] = unpackFloat2x16(vv[k]);
             }
             [[unroll]] for (uint k = 0; k < 3; ++k) {
-                const vec4 P = Psh[(c * ROWS + 12 * rg) / 4 + k];
-                [[unroll]] for (uint d = 0; d < 8; ++d) {
-                    O[4 * k][d]     = fma(P.x, float(v[d]), O[4 * k][d]);
-                    O[4 * k + 1][d] = fma(P.y, float(v[d]), O[4 * k + 1][d]);
-                    O[4 * k + 2][d] = fma(P.z, float(v[d]), O[4 * k + 2][d]);
-                    O[4 * k + 3][d] = fma(P.w, float(v[d]), O[4 * k + 3][d]);
+                const f16vec4 P = Psh[(c * ROWS + 12 * rg) / 4 + k];
+                [[unroll]] for (uint d = 0; d < 4; ++d) {
+                    if (c == 0) {
+                        Oh[4 * k][d]     = f16vec2(P.x) * v[d];
+                        Oh[4 * k + 1][d] = f16vec2(P.y) * v[d];
+                        Oh[4 * k + 2][d] = f16vec2(P.z) * v[d];
+                        Oh[4 * k + 3][d] = f16vec2(P.w) * v[d];
+                    } else {
+                        Oh[4 * k][d]     = fma(f16vec2(P.x), v[d], Oh[4 * k][d]);
+                        Oh[4 * k + 1][d] = fma(f16vec2(P.y), v[d], Oh[4 * k + 1][d]);
+                        Oh[4 * k + 2][d] = fma(f16vec2(P.z), v[d], Oh[4 * k + 2][d]);
+                        Oh[4 * k + 3][d] = fma(f16vec2(P.w), v[d], Oh[4 * k + 3][d]);
+                    }
                 }
+            }
+        }
+        [[unroll]] for (uint i = 0; i < 12; ++i) {
+            [[unroll]] for (uint d = 0; d < 4; ++d) {
+                O[i][2 * d]     += float(Oh[i][d].x);
+                O[i][2 * d + 1] += float(Oh[i][d].y);
             }
         }
     }
