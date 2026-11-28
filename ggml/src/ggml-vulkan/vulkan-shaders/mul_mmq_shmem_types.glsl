@@ -18,6 +18,8 @@ struct block_a_cache {
 #if defined(DATA_A_PTQ1_0) && !defined(MUL_MAT_ID)
 // half the shmem of 4, so more workgroups fit a CU (RDNA1: 3-7% faster), keep in sync with ggml_vk_matmul_int_shmem_support
 #define BK_STEP 2
+// load the next step's A words and B blocks to registers while the current step runs
+#define MMQ_PREFETCH
 #endif
 struct block_a_cache {
     int32_t qs[8];

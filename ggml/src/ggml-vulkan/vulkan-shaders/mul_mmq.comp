@@ -106,6 +106,68 @@ block_b_cache cache_b;
 #include "mul_mm_id_funcs.glsl"
 #include "mul_mmq_funcs.glsl"
 
+#ifdef MMQ_PREFETCH
+// A words and B blocks of one step, per row or column a thread loads, then per k step
+const uint LOADSTRIDE_A = BLOCK_SIZE * LOAD_VEC_A / BK;
+const uint LOADSTRIDE_B = BLOCK_SIZE * LOAD_VEC_B / BK;
+const uint A_ITEMS = (BM + LOADSTRIDE_A - 1) / LOADSTRIDE_A;
+const uint B_ITEMS = (BN + LOADSTRIDE_B - 1) / LOADSTRIDE_B;
+uint pf_a_w[A_ITEMS * BK_STEP];
+uint pf_a_qhd[A_ITEMS * BK_STEP];
+ivec4 pf_b_qs[B_ITEMS * BK_STEP];
+vec2 pf_b_ds[B_ITEMS * BK_STEP];
+
+void prefetch_ab(const uint pos_a_ib, const uint pos_b_ib, const uint block, const uint end_k, const uint loadc_a, const uint loadr_a, const uint loadc_b, const uint loadr_b) {
+    [[unroll]] for (uint i = 0; i < A_ITEMS; i++) {
+        const uint buf_ib = loadc_a + i * LOADSTRIDE_A;
+        const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;
+        [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
+            if (buf_ib < BM && block + k_step * BK < end_k) {
+                pf_a_w[i * BK_STEP + k_step] = ptq1_0_a_word(ib + k_step, loadr_a);
+                pf_a_qhd[i * BK_STEP + k_step] = loadr_a == 0 ? data_a_packed32[(ib + k_step) / 4].qh_d : 0u;
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0; i < B_ITEMS; i++) {
+        const uint buf_ib = loadc_b + i * LOADSTRIDE_B;
+        const uint ib = pos_b_ib + buf_ib * p.stride_b / BK;
+        [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
+            const bool ok = buf_ib < BN && block + k_step * BK < end_k;
+            const uint ibk = ok ? ib + k_step : 0;
+            pf_b_qs[i * BK_STEP + k_step] = ok ? data_b[ibk / 4].qs[(ibk % 4) * 2 + loadr_b] : ivec4(0);
+            pf_b_ds[i * BK_STEP + k_step] = ok && loadr_b == 0 ? vec2(data_b[ibk / 4].ds[ibk % 4]) : vec2(0.0f);
+        }
+    }
+}
+
+void store_ab(const uint pos_a_ib, const uint block, const uint end_k, const uint loadc_a, const uint loadr_a, const uint loadc_b, const uint loadr_b) {
+    [[unroll]] for (uint i = 0; i < A_ITEMS; i++) {
+        const uint buf_ib = loadc_a + i * LOADSTRIDE_A;
+        const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;
+        [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
+            if (buf_ib < BM && block + k_step * BK < end_k) {
+                ptq1_0_word_to_shmem(k_step * BM + buf_ib, ib + k_step, loadr_a, pf_a_w[i * BK_STEP + k_step], pf_a_qhd[i * BK_STEP + k_step]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0; i < B_ITEMS; i++) {
+        const uint buf_ib = loadc_b + i * LOADSTRIDE_B;
+        [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
+            if (buf_ib < BN) {
+                const ivec4 v = pf_b_qs[i * BK_STEP + k_step];
+                if (loadr_b == 0) {
+                    buf_b[k_step * BN + buf_ib].ds = FLOAT_TYPEV2(pf_b_ds[i * BK_STEP + k_step]);
+                }
+                buf_b[k_step * BN + buf_ib].qs[loadr_b * 4    ] = v.x;
+                buf_b[k_step * BN + buf_ib].qs[loadr_b * 4 + 1] = v.y;
+                buf_b[k_step * BN + buf_ib].qs[loadr_b * 4 + 2] = v.z;
+                buf_b[k_step * BN + buf_ib].qs[loadr_b * 4 + 3] = v.w;
+            }
+        }
+    }
+}
+#endif
+
 void main() {
     const uint ic = gl_WorkGroupID.y;
 
@@ -210,7 +272,25 @@ void main() {
         sums[i] = ACC_TYPE(0.0f);
     }
 
+#ifdef MMQ_PREFETCH
+    if (start_k < end_k) {
+        prefetch_ab(pos_a_ib, pos_b_ib, start_k, end_k, loadc_a, loadr_a, loadc_b, loadr_b);
+    }
+#endif
+
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
+#ifdef MMQ_PREFETCH
+        store_ab(pos_a_ib, block, end_k, loadc_a, loadr_a, loadc_b, loadr_b);
+
+        barrier();
+
+        pos_a_ib += BK_STEP;
+        pos_b_ib += BK_STEP;
+
+        if (block + BK * BK_STEP < end_k) {
+            prefetch_ab(pos_a_ib, pos_b_ib, block + BK * BK_STEP, end_k, loadc_a, loadr_a, loadc_b, loadr_b);
+        }
+#else
         [[unroll]] for (uint l = 0; loadc_a + l < BM; l += loadstride_a) {
             const uint buf_ib = loadc_a + l;
             const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;
@@ -242,6 +322,7 @@ void main() {
 
         pos_a_ib += BK_STEP;
         pos_b_ib += BK_STEP;
+#endif
 
         for (uint k_step = 0; k_step < BK_STEP; k_step++) {
             // Load from shared into cache

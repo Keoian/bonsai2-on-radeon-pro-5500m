@@ -28,21 +28,25 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs) {
 
 // Unsigned trits 0..2, the -1 offset goes through the q8_1 sums like Q2_0.
 // Elements 4*iqs .. 4*iqs+3 of a 32-element sub-block are one qs dword at one trit level, or two qh levels for elements 120..127.
-void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs) {
-    const uint block_idx = ib / 4;
+// The load (ptq1_0_a_word) and the decode (ptq1_0_word_to_shmem) are apart so that MMQ_PREFETCH can load the next step early.
+uint ptq1_0_a_word(const uint ib, const uint iqs) {
+    const uint e0 = (ib & 3u) * 32u + iqs * 4u;
+    return e0 < 120u ? data_a_packed32[ib / 4].qs[e0 < 80u ? (e0 & 15u) >> 2u : 4u + (((e0 - 80u) & 7u) >> 2u)] : data_a_packed32[ib / 4].qh_d;
+}
+
+// qh_d is only read for iqs == 0 (the scale)
+void ptq1_0_word_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const uint w, const uint qh_d) {
     const uint e0 = (ib & 3u) * 32u + iqs * 4u;
 
     uint q;
     if (e0 < 120u) {
-        const uint w = data_a_packed32[block_idx].qs[e0 < 80u ? (e0 & 15u) >> 2u : 4u + (((e0 - 80u) & 7u) >> 2u)];
         const uint m = POW3_MOD256[e0 < 80u ? e0 >> 4u : (e0 - 80u) >> 3u];
         // two bytes per 16-bit lane: bytes 0,2 in lo, bytes 1,3 in hi; the trit lands in bits 8-9 of each lane
         const uint lo = (((w & 0x00FF00FFu) * m) & 0x00FF00FFu) * 3u;
         const uint hi = ((((w >> 8u) & 0x00FF00FFu) * m) & 0x00FF00FFu) * 3u;
         q = ((lo >> 8u) & 0x00030003u) | (hi & 0x03000300u);
     } else {
-        const uint qh = data_a_packed32[block_idx].qh_d;
-        uint v = (qh & 0xFFu) | ((qh & 0xFF00u) << 8u);
+        uint v = (w & 0xFFu) | ((w & 0xFF00u) << 8u);
         if (e0 == 124u) {
             v = (v * 9u) & 0x00FF00FFu;
         }
@@ -53,8 +57,12 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs) {
     buf_a[buf_ib].qs[iqs] = int32_t(q);
 
     if (iqs == 0) {
-        buf_a[buf_ib].dm = FLOAT_TYPE(data_a[block_idx].d);
+        buf_a[buf_ib].dm = FLOAT_TYPE(unpackHalf2x16(qh_d).y);
     }
+}
+
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs) {
+    ptq1_0_word_to_shmem(buf_ib, ib, iqs, ptq1_0_a_word(ib, iqs), iqs == 0 ? data_a_packed32[ib / 4].qh_d : 0u);
 }
 #endif
 
