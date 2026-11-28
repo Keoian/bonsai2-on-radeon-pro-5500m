@@ -3,7 +3,7 @@
 // Prompt flash attention for a q8_0 (or q4_0 with K_Q4_0) K / q4_0 V cache with head size 256 and GQA. Tested on RDNA1.
 // A workgroup does Br tokens x all row_split (= GQA ratio) Q heads of one KV head, so each K/V block is loaded and decoded once for all of them.
 // Each step takes Bc = 16 KV columns: K goes to shmem as int8 blocks, V as f16. QK: int8 dot with Q quantized once to shmem, 3 rows x 2 columns a thread.
-// PV: 12 rows x 8 dims a thread, fp32 sums.
+// PV: 12 rows x 8 dims a thread, each step in packed f16, added to fp32 O.
 
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_EXT_shader_16bit_storage : require
@@ -277,7 +277,6 @@ void main() {
             }
             const float smax = subgroupClusteredMax(max(S[i][0], S[i][1]), 8);
             float e = 1.0;
-            // keep the old max until a score is 8 above it (P <= e^8 in fp32), so most steps skip the O rescale
             if (smax > Mrow[i]) {
                 e = exp(Mrow[i] - smax);
                 Mrow[i] = smax;
