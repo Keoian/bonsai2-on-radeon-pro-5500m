@@ -1,0 +1,366 @@
+#version 450
+
+// Prompt flash attention for a q8_0 (or q4_0 with K_Q4_0) K / q4_0 V cache with head size 256 and GQA. Tested on RDNA1.
+// A workgroup does Br tokens x all row_split (= GQA ratio) Q heads of one KV head, so each K/V block is loaded and decoded once for all of them.
+// Each step takes Bc = 16 KV columns: K goes to shmem as int8 blocks, V as f16. QK: int8 dot with Q quantized once to shmem, 3 rows x 2 columns a thread.
+// PV: 12 rows x 8 dims a thread, fp32 sums.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_vote : enable
+
+#include "types.glsl"
+#include "flash_attn_base.glsl"
+
+// The host sets HSK = HSV = 256, Bc = 16, WorkGroupSize = 128 (4 subgroups of 32) and Br * row_split <= ROWS.
+const uint32_t G = row_split;          // Q heads of the KV head
+const uint32_t T = Br;                 // tokens of the workgroup
+const uint32_t ROWS = 48;              // G * T, padded
+const uint32_t WG = 128;
+const uint32_t QS = 17;                // uvec4 per Q row in shmem (16 + 1 pad)
+const uint32_t KS = 17;                // uvec4 per K column in shmem
+const uint32_t KDS = 9;                // K block scales per column in shmem (8 + 1 pad)
+#ifdef K_Q4_0
+const uint32_t K_WORDS = 5;            // dwords that hold one q4_0 block (2 bytes of d, 16 of qs)
+#else
+const uint32_t K_WORDS = 9;            // dwords that hold one q8_0 block (2 bytes of d, 32 of qs)
+#endif
+
+layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
+layout (binding = 1) readonly buffer K32 {uint data_k32[];};
+layout (binding = 2) readonly buffer V32 {uint data_v32[];};
+layout (binding = 3) readonly buffer M16 {float16_t data_m16[];};
+
+shared uvec4 Qsh[ROWS * QS];           // int8 Q, 8 blocks of 32 a row
+shared float Qdsh[ROWS * 8];           // Q block scales; after the loop: M of each row
+shared uvec4 Ksh[Bc * KS];             // int8 K of the step
+shared float Kdsh[Bc * KDS];
+shared uvec4 Vsh[Bc * 32];             // f16 V of the step
+shared vec4 Psh[Bc * ROWS / 4];        // P[column][row]
+shared vec4 Esh[ROWS / 4];             // rescale of each row in this step; after the loop: L of each row
+shared float Msh[T * Bc];              // mask of the step
+shared uint rescale_sh;
+
+uint kreg[K_WORDS], vreg[5];
+uint k_base, k_col, v_base, v_col;
+
+void load_step(const uint j) {
+    const uint c = gl_LocalInvocationIndex / 8;
+    const uint b = gl_LocalInvocationIndex % 8;
+    const uint col = KV_bounds_check ? min(j * Bc + c, KV - 1) : j * Bc + c;
+    const uint kq = (k_base + col * k_col + b * FaBlockBytesK) / 4;
+    [[unroll]] for (uint i = 0; i < K_WORDS; ++i) {
+        kreg[i] = data_k32[kq + i];
+    }
+    const uint vq = (v_base + col * v_col + b * FaBlockBytesV) / 4;
+    [[unroll]] for (uint i = 0; i < 5; ++i) {
+        vreg[i] = data_v32[vq + i];
+    }
+}
+
+// Rows and blocks start 4-byte aligned, so even blocks start at byte 0 of a dword (qs at byte 2) and odd blocks at byte 2 (qs aligned).
+void store_step() {
+    const uint c = gl_LocalInvocationIndex / 8;
+    const uint b = gl_LocalInvocationIndex % 8;
+    const bool odd = (b & 1) != 0;
+
+    const float kd = unpackHalf2x16(odd ? kreg[0] >> 16 : kreg[0]).x;
+    uint kq[K_WORDS - 1];
+    [[unroll]] for (uint i = 0; i < K_WORDS - 1; ++i) {
+        kq[i] = odd ? kreg[i + 1] : (kreg[i] >> 16) | (kreg[i + 1] << 16);
+    }
+#ifdef K_Q4_0
+    uint k8[8];
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        // nibble n -> int8 n - 8
+        const uint lo = kq[i] & 0x0F0F0F0F;
+        const uint hi = (kq[i] >> 4) & 0x0F0F0F0F;
+        k8[i]     = (lo ^ 0x08080808) | ((~lo & 0x08080808) * 0x1E);
+        k8[i + 4] = (hi ^ 0x08080808) | ((~hi & 0x08080808) * 0x1E);
+    }
+    Ksh[c * KS + 2 * b]     = uvec4(k8[0], k8[1], k8[2], k8[3]);
+    Ksh[c * KS + 2 * b + 1] = uvec4(k8[4], k8[5], k8[6], k8[7]);
+#else
+    Ksh[c * KS + 2 * b]     = uvec4(kq[0], kq[1], kq[2], kq[3]);
+    Ksh[c * KS + 2 * b + 1] = uvec4(kq[4], kq[5], kq[6], kq[7]);
+#endif
+    Kdsh[c * KDS + b] = kd;
+
+    const float vd = unpackHalf2x16(odd ? vreg[0] >> 16 : vreg[0]).x;
+    const float nd = -8.0 * vd;
+    uint h[16];
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        const uint x = odd ? vreg[i + 1] : (vreg[i] >> 16) | (vreg[i + 1] << 16);
+        const uint lo = x & 0x0F0F0F0F;
+        const uint hi = (x >> 4) & 0x0F0F0F0F;
+        // byte k of qs dword i holds elements 4i+k (low nibble) and 16+4i+k (high nibble)
+        h[2 * i]         = packFloat2x16(f16vec2(fma(float(lo & 0xFF), vd, nd), fma(float((lo >> 8) & 0xFF), vd, nd)));
+        h[2 * i + 1]     = packFloat2x16(f16vec2(fma(float((lo >> 16) & 0xFF), vd, nd), fma(float(lo >> 24), vd, nd)));
+        h[8 + 2 * i]     = packFloat2x16(f16vec2(fma(float(hi & 0xFF), vd, nd), fma(float((hi >> 8) & 0xFF), vd, nd)));
+        h[8 + 2 * i + 1] = packFloat2x16(f16vec2(fma(float((hi >> 16) & 0xFF), vd, nd), fma(float(hi >> 24), vd, nd)));
+    }
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        Vsh[c * 32 + 4 * b + i] = uvec4(h[4 * i], h[4 * i + 1], h[4 * i + 2], h[4 * i + 3]);
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+
+    N = p.N;
+    KV = p.KV;
+    uint blk = gl_WorkGroupID.x;
+    split_k_index = 0;
+    if (p.k_num > 1) {
+        split_k_index = blk % p.k_num;
+        blk /= p.k_num;
+    }
+    const uint tok0 = blk * T;
+    iq2 = gl_WorkGroupID.y * G;
+    iq3 = gl_WorkGroupID.z;
+    ik2 = iq2 / (p.neq2 / p.nek2);
+    ik3 = iq3 / (p.neq3 / p.nek3);
+    iv2 = iq2 / (p.neq2 / p.nev2);
+    iv3 = iq3 / (p.neq3 / p.nev3);
+    start_j = split_k_index * p.split_kv / Bc;
+    end_j = CEIL_DIV(min(KV, (split_k_index + 1) * p.split_kv), Bc);
+
+    const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
+    const float NEG_INF = uintBitsToFloat(0xFF800000);
+
+    // Q of every row, quantized to int8 blocks of 32
+    [[unroll]] for (uint idx = tid; idx < ROWS * 8; idx += WG) {
+        const uint r = idx / 8;
+        const uint b = idx % 8;
+        const uint tok = tok0 + r / G;
+        const bool ok = r < G * T && tok < N;
+        const uint qo = ((ok ? tok : 0) * p.nb01 + ((iq2 + r % G) * p.nb02 + iq3 * p.nb03) / 4) / 4 + b * 8;
+        vec4 qv[8];
+        float amax = 0.0;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            qv[i] = ok ? data_qv4[qo + i] * p.scale : vec4(0.0);
+            const vec4 a = abs(qv[i]);
+            amax = max(amax, max(max(a.x, a.y), max(a.z, a.w)));
+        }
+        const float qd = amax / 127.0;
+        const float id = qd != 0.0 ? 1.0 / qd : 0.0;
+        uint w[8];
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            w[i] = pack32(i8vec4(round(qv[i] * id)));
+        }
+        Qsh[r * QS + 2 * b]     = uvec4(w[0], w[1], w[2], w[3]);
+        Qsh[r * QS + 2 * b + 1] = uvec4(w[4], w[5], w[6], w[7]);
+        Qdsh[r * 8 + b] = qd;
+    }
+
+    // QK and softmax: rows rt + 16 i, columns ct + 8 m
+    const uint ct = lane % 8;
+    const uint rt = sg * 4 + lane / 8;
+    // PV: rows 12 rg + i, dims 8 dg + d
+    const uint rg = sg;
+    const uint dg = lane;
+
+    float Mrow[3], Lrow[3];
+    [[unroll]] for (uint i = 0; i < 3; ++i) {
+        Mrow[i] = NEG_FLT_MAX_OVER_2;
+        Lrow[i] = 0.0;
+    }
+    float O[12][8];
+    [[unroll]] for (uint i = 0; i < 12; ++i) {
+        [[unroll]] for (uint d = 0; d < 8; ++d) {
+            O[i][d] = 0.0;
+        }
+    }
+
+    k_base = ik2 * p.nb12 + ik3 * p.nb13;
+    k_col = p.nb11 * FaBlockBytesK;
+    v_base = iv2 * p.nb22 + iv3 * p.nb23;
+    v_col = p.nb21 * FaBlockBytesV;
+
+    const uint mo_stride = CEIL_DIV(KV, 16 * Bc);
+    uint mo_offset = mo_stride * blk;
+    uint m_offset = 0;
+    if (p.nem2 != 1 || p.nem3 != 1) {
+        m_offset = ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * p.nem1 * KV;
+        mo_offset += ((iq3 % p.nem3) * p.nem2 + (iq2 % p.nem2)) * CEIL_DIV(p.nem1, Br) * mo_stride;
+    }
+    uint mask_opt = 0;
+    uint mask_opt_idx = ~0u;
+
+    if (start_j < end_j) {
+        load_step(start_j);
+    }
+
+    [[dont_unroll]]
+    for (uint j = start_j; j < end_j; ++j) {
+        uint mask_bits = MASK_ENABLE ? 0 : MASK_OPT_ALL_ZERO;
+        if (MASK_ENABLE && USE_MASK_OPT) {
+            if (mask_opt_idx != j / 16) {
+                mask_opt_idx = j / 16;
+                mask_opt = data_mask_opt[mo_offset + mask_opt_idx];
+            }
+            mask_bits = (mask_opt >> ((j % 16) * 2)) & 0x3;
+            if (mask_bits == MASK_OPT_ALL_NEG_INF) {
+                if (j + 1 < end_j) {
+                    load_step(j + 1);
+                }
+                continue;
+            }
+        }
+
+        barrier();
+        store_step();
+        if (MASK_ENABLE && mask_bits != MASK_OPT_ALL_ZERO) {
+            [[unroll]] for (uint idx = tid; idx < T * Bc; idx += WG) {
+                const uint tok = tok0 + idx / Bc;
+                const uint col = j * Bc + idx % Bc;
+                Msh[idx] = tok < p.nem1 && (!KV_bounds_check || col < KV) ? float(data_m16[m_offset + tok * KV + col]) : 0.0;
+            }
+        }
+        if (tid == 0) {
+            rescale_sh = 0;
+        }
+        barrier();
+
+        if (j + 1 < end_j) {
+            load_step(j + 1);
+        }
+
+        float S[3][2];
+        [[unroll]] for (uint i = 0; i < 3; ++i) {
+            S[i][0] = 0.0;
+            S[i][1] = 0.0;
+        }
+        [[unroll]] for (uint b = 0; b < 8; ++b) {
+            uvec4 q[3][2];
+            float qd[3];
+            [[unroll]] for (uint i = 0; i < 3; ++i) {
+                q[i][0] = Qsh[(rt + 16 * i) * QS + 2 * b];
+                q[i][1] = Qsh[(rt + 16 * i) * QS + 2 * b + 1];
+                qd[i] = Qdsh[(rt + 16 * i) * 8 + b];
+            }
+            [[unroll]] for (uint m = 0; m < 2; ++m) {
+                const uvec4 k0 = Ksh[(ct + 8 * m) * KS + 2 * b];
+                const uvec4 k1 = Ksh[(ct + 8 * m) * KS + 2 * b + 1];
+                const float kd = Kdsh[(ct + 8 * m) * KDS + b];
+                [[unroll]] for (uint i = 0; i < 3; ++i) {
+                    int32_t acc = 0;
+                    acc = dotPacked4x8AccSatEXT(int32_t(q[i][0].x), int32_t(k0.x), acc);
+                    acc = dotPacked4x8AccSatEXT(int32_t(q[i][0].y), int32_t(k0.y), acc);
+                    acc = dotPacked4x8AccSatEXT(int32_t(q[i][0].z), int32_t(k0.z), acc);
+                    acc = dotPacked4x8AccSatEXT(int32_t(q[i][0].w), int32_t(k0.w), acc);
+                    acc = dotPacked4x8AccSatEXT(int32_t(q[i][1].x), int32_t(k1.x), acc);
+                    acc = dotPacked4x8AccSatEXT(int32_t(q[i][1].y), int32_t(k1.y), acc);
+                    acc = dotPacked4x8AccSatEXT(int32_t(q[i][1].z), int32_t(k1.z), acc);
+                    acc = dotPacked4x8AccSatEXT(int32_t(q[i][1].w), int32_t(k1.w), acc);
+                    S[i][m] = fma(float(acc), qd[i] * kd, S[i][m]);
+                }
+            }
+        }
+
+        [[unroll]] for (uint i = 0; i < 3; ++i) {
+            const uint r = rt + 16 * i;
+            [[unroll]] for (uint m = 0; m < 2; ++m) {
+                if (MASK_ENABLE && mask_bits != MASK_OPT_ALL_ZERO) {
+                    S[i][m] += Msh[min(r / G, T - 1) * Bc + ct + 8 * m];
+                }
+                if (KV_bounds_check && j * Bc + ct + 8 * m >= KV) {
+                    S[i][m] = NEG_INF;
+                }
+            }
+            const float smax = subgroupClusteredMax(max(S[i][0], S[i][1]), 8);
+            float e = 1.0;
+            if (smax > Mrow[i]) {
+                e = exp(Mrow[i] - smax);
+                Mrow[i] = smax;
+                Lrow[i] *= e;
+            }
+            const float p0 = exp(S[i][0] - Mrow[i]);
+            const float p1 = exp(S[i][1] - Mrow[i]);
+            Lrow[i] += p0 + p1;
+            Psh[(ct * ROWS + r) / 4][r % 4] = p0;
+            Psh[((ct + 8) * ROWS + r) / 4][r % 4] = p1;
+            if (ct == 0) {
+                Esh[r / 4][r % 4] = e;
+            }
+            if (subgroupAny(e != 1.0) && lane == 0) {
+                rescale_sh = 1;
+            }
+        }
+        barrier();
+
+        if (rescale_sh != 0) {
+            [[unroll]] for (uint k = 0; k < 3; ++k) {
+                const vec4 e = Esh[3 * rg + k];
+                [[unroll]] for (uint d = 0; d < 8; ++d) {
+                    O[4 * k][d]     *= e.x;
+                    O[4 * k + 1][d] *= e.y;
+                    O[4 * k + 2][d] *= e.z;
+                    O[4 * k + 3][d] *= e.w;
+                }
+            }
+        }
+        [[unroll]] for (uint c = 0; c < Bc; ++c) {
+            const uvec4 vv = Vsh[c * 32 + dg];
+            float v[8];
+            [[unroll]] for (uint k = 0; k < 4; ++k) {
+                const vec2 f = unpackHalf2x16(vv[k]);
+                v[2 * k] = f.x;
+                v[2 * k + 1] = f.y;
+            }
+            [[unroll]] for (uint k = 0; k < 3; ++k) {
+                const vec4 P = Psh[(c * ROWS + 12 * rg) / 4 + k];
+                [[unroll]] for (uint d = 0; d < 8; ++d) {
+                    O[4 * k][d]     = fma(P.x, v[d], O[4 * k][d]);
+                    O[4 * k + 1][d] = fma(P.y, v[d], O[4 * k + 1][d]);
+                    O[4 * k + 2][d] = fma(P.z, v[d], O[4 * k + 2][d]);
+                    O[4 * k + 3][d] = fma(P.w, v[d], O[4 * k + 3][d]);
+                }
+            }
+        }
+    }
+
+    // L and M of each row, from the QK lanes to the PV lanes
+    barrier();
+    [[unroll]] for (uint i = 0; i < 3; ++i) {
+        const uint r = rt + 16 * i;
+        const float L = subgroupClusteredAdd(Lrow[i], 8);
+        if (ct == 0) {
+            Esh[r / 4][r % 4] = L;
+            Qdsh[r] = Mrow[i];
+        }
+    }
+    barrier();
+
+    [[unroll]] for (uint i = 0; i < 12; ++i) {
+        const uint r = 12 * rg + i;
+        const uint tok = tok0 + r / G;
+        const uint head = iq2 + r % G;
+        if (r >= G * T || tok >= N) {
+            continue;
+        }
+        const float L = Esh[r / 4][r % 4];
+        if (p.k_num > 1) {
+            const uint o_offset = HSV * p.ne1 * (split_k_index + p.k_num * (tok + p.ne2 * iq3)) / 4 + head * HSV / 4 + 2 * dg;
+            data_ov4[o_offset]     = vec4(O[i][0], O[i][1], O[i][2], O[i][3]);
+            data_ov4[o_offset + 1] = vec4(O[i][4], O[i][5], O[i][6], O[i][7]);
+            if (dg == 0) {
+                const uint lm_offset = HSV * p.ne1 * p.k_num * p.ne2 * p.ne3 + p.ne1 * 2 * (split_k_index + p.k_num * (tok + p.ne2 * iq3));
+                data_o[lm_offset + head] = L;
+                data_o[lm_offset + p.ne1 + head] = Qdsh[r];
+            }
+        } else {
+            const float Linv = L == 0.0 ? 0.0 : 1.0 / L;
+            const uint o_offset = (iq3 * p.ne2 * p.ne1 * HSV + tok * p.ne1 * HSV + head * HSV) / 4 + 2 * dg;
+            data_ov4[o_offset]     = vec4(O[i][0], O[i][1], O[i][2], O[i][3]) * Linv;
+            data_ov4[o_offset + 1] = vec4(O[i][4], O[i][5], O[i][6], O[i][7]) * Linv;
+        }
+    }
+}
