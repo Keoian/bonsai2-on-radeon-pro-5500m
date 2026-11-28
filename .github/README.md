@@ -258,7 +258,10 @@ WikiText-2 test, 4 x 4096 tokens (lower is better):
 | q4_0 / q4_0 | 10.341 | 0.0053 | 97.2% |
 | **q4_0 / q4_0, mean-centered** | **10.219** | **0.0036** | **97.5%** |
 
-The centered 4-bit cache keeps the perplexity of the 8-bit one and about doubles its (small) divergence.
+The centered 4-bit cache keeps the perplexity of the 8-bit one and about doubles its (small) divergence. These were
+measured before the prompt attention kernel; with it they move within run-to-run noise (q8_0 / q4_0 0.0020, centered
+q4_0 0.0041). Its error against the exact result is 10-600x smaller than the old shader's, which sums in f16, and the
+f16 reference runs that old shader.
 `-NoMeanCenter` turns the centering off; `-CacheK q8_0` goes back to the 8-bit keys (and the shorter context).
 
 ### Long contexts
@@ -271,10 +274,12 @@ that depth.
 - Decode at 64k: 17.7 tok/s with MTP (75% of drafts accepted, about 100 ms per step) and 14.9 tok/s without (the
   same cache restored into a server without MTP). At that depth attention takes about 1 ms per layer per token,
   2 ms for the 2-token MTP verify, so it is about a third of each step.
-- Reading the prompt took 64 minutes (17 tok/s on average): 54 tok/s in the first 4k tokens, 26 at 18k, 17 at 35k,
-  12 at 51k. The prompt side of attention is the slow part at depth (2.7 s per layer for a 512-token batch at 64k).
-  In a chat only each turn's new text is read, but a long paste deep into a chat takes minutes. A 64k context saved
-  with `.\chat-cache.ps1 save` is a 1.9 GB file and restores in 2 s.
+- Reading the prompt took 21 minutes (51 tok/s on average): 72 tok/s in the first 4k tokens, 59 at 18k, 48 at 35k,
+  45 at 51k, 43 at 63k. Before the prompt attention kernel (`flash_attn_pp.comp`) it took 64 minutes (17 tok/s on
+  average, 12 at 51k): the old shader spent 2.7 s per layer on a 512-token batch at 64k, the new one 0.27 s. The
+  rest takes the same time at any depth, about 6.4 s per 512 tokens (80 tok/s at short context), mostly the ternary
+  matrix products. In a chat only each turn's new text is read. A 64k context saved with `.\chat-cache.ps1 save` is a
+  1.9 GB file and restores in 2 s.
 
 ## Chat UI
 
