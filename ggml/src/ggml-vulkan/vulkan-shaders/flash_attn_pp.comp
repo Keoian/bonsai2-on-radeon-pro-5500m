@@ -277,7 +277,8 @@ void main() {
             }
             const float smax = subgroupClusteredMax(max(S[i][0], S[i][1]), 8);
             float e = 1.0;
-            if (smax > Mrow[i]) {
+            // keep the old max until a score is 8 above it (P <= e^8 in fp32), so most steps skip the O rescale
+            if (smax > Mrow[i] + 8.0) {
                 e = exp(Mrow[i] - smax);
                 Mrow[i] = smax;
                 Lrow[i] *= e;
@@ -309,19 +310,19 @@ void main() {
         }
         [[unroll]] for (uint c = 0; c < Bc; ++c) {
             const uvec4 vv = Vsh[c * 32 + dg];
-            float v[8];
+            float16_t v[8];
             [[unroll]] for (uint k = 0; k < 4; ++k) {
-                const vec2 f = unpackHalf2x16(vv[k]);
+                const f16vec2 f = unpackFloat2x16(vv[k]);
                 v[2 * k] = f.x;
                 v[2 * k + 1] = f.y;
             }
             [[unroll]] for (uint k = 0; k < 3; ++k) {
                 const vec4 P = Psh[(c * ROWS + 12 * rg) / 4 + k];
                 [[unroll]] for (uint d = 0; d < 8; ++d) {
-                    O[4 * k][d]     = fma(P.x, v[d], O[4 * k][d]);
-                    O[4 * k + 1][d] = fma(P.y, v[d], O[4 * k + 1][d]);
-                    O[4 * k + 2][d] = fma(P.z, v[d], O[4 * k + 2][d]);
-                    O[4 * k + 3][d] = fma(P.w, v[d], O[4 * k + 3][d]);
+                    O[4 * k][d]     = fma(P.x, float(v[d]), O[4 * k][d]);
+                    O[4 * k + 1][d] = fma(P.y, float(v[d]), O[4 * k + 1][d]);
+                    O[4 * k + 2][d] = fma(P.z, float(v[d]), O[4 * k + 2][d]);
+                    O[4 * k + 3][d] = fma(P.w, float(v[d]), O[4 * k + 3][d]);
                 }
             }
         }
