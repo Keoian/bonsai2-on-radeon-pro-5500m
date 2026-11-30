@@ -54,12 +54,14 @@ param(
     [int]    $Ngl = 99,
     [int]    $Parallel = 1,
     [string] $ModelDir,
-    # where chat-cache.ps1 saves and restores chats (the server's slot save path)
-    [string] $SlotDir = (Join-Path $PSScriptRoot "slots"),
+    # where chat-cache.ps1 saves and restores chats (the server's slot save path); default .\slots next to this script
+    [string] $SlotDir,
     [Parameter(ValueFromRemainingArguments = $true)] [string[]] $Extra
 )
 
 $ErrorActionPreference = "Stop"
+# set here, not as the param default: Windows PowerShell 5.1 leaves $PSScriptRoot empty in param() under powershell -File
+if (-not $SlotDir) { $SlotDir = Join-Path $PSScriptRoot "slots" }
 $RepoRoot = Split-Path $PSScriptRoot -Parent
 $Bin      = Join-Path $RepoRoot "build\bin\llama-server.exe"
 $WebUI    = Join-Path $PSScriptRoot "webui"

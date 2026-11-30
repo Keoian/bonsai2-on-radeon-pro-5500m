@@ -19,10 +19,13 @@ param(
     [string] $Name = "chat",
     [int]    $Port = 8080,
     [int]    $Slot = 0,
-    [string] $SlotDir = (Join-Path $PSScriptRoot "slots")
+    # default .\slots next to this script
+    [string] $SlotDir
 )
 
 $ErrorActionPreference = "Stop"
+# set here, not as the param default: Windows PowerShell 5.1 leaves $PSScriptRoot empty in param() under powershell -File
+if (-not $SlotDir) { $SlotDir = Join-Path $PSScriptRoot "slots" }
 
 if ($Action -eq "list") {
     Get-ChildItem $SlotDir -Filter *.bin -ErrorAction SilentlyContinue |
