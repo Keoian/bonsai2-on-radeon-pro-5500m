@@ -221,6 +221,9 @@ so all the kernels above apply. Put these in `bonsai2-5500m\models\`:
 .\bonsai2-5500m\start-server.ps1 -Version 2.5 -Mtp -CacheK q8_0 -Ctx 49152   # 48k with the Bonsai 2 cache types
 ```
 
+`bonsai2-5500m\start-bonsai25-mtp.bat` runs the first line from Explorer or cmd (double-click it); extra arguments
+such as `-Lan` are passed on.
+
 | Bonsai 2.5, server decode | No MTP | MTP |
 |---|---|---|
 | short context, greedy, 4 prompts x 128 tokens, thinking off | 19.5 tok/s | 26.3 tok/s, 72.7% accepted |
